@@ -1,0 +1,216 @@
+networks:
+  frontend:
+    driver: bridge
+    ipam:
+      config: [{ subnet: <hidden>/24 }]
+  backend:
+    driver: bridge
+    ipam:
+      config: [{ subnet: <hidden>/24 }]
+  monitoring:
+    driver: bridge
+    ipam:
+      config: [{ subnet: <hidden>/24 }]
+
+volumes:
+  auth:
+
+services:
+  # ───────────────────────── Gateways (L3/L4 bridge / NAT box) ─────────────────────────
+  gateway:
+    build: ./services/gateway
+    hostname: gateway.edge.local
+    container_name: edge-gateway
+    cap_add: [NET_ADMIN]
+    sysctls:
+      net.ipv4.ip_forward: "1"
+    dns:
+      - <hidden>
+    networks:
+      frontend:
+        ipv4_address: <hidden>
+      backend:
+        ipv4_address: <hidden>
+    healthcheck:
+      test: ["CMD-SHELL", "ip a >/dev/null 2>&1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  # ───────────────────────────────────── DNS ───────────────────────────────────────────
+  dns:
+    build: ./services/dns
+    container_name: edge-dns
+    hostname: dns.edge.local
+    dns:
+      - <hidden>
+    ports:
+      - "${DNS_TCP}:53/tcp"
+      - "${DNS_UDP}:53/udp"
+    volumes:
+      - ./volumes/dns:/var/lib/bind
+      - ./services/dns/etc/bbind:/etc/bind:ro
+    networks:
+      frontend:
+        ipv4_address: <hidden>
+      backend:
+        ipv4_address: <hidden>
+    healthcheck:
+      test: ["CMD-SHELL", "dig @127.0.0.1 localhost +short || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+    depends_on: [gateway]
+
+  # ─────────────────────────────────── HAProxy ────────────────────────────────────────
+  haproxy:
+    build: ./services/haproxy
+    container_name: edge-haproxy
+    hostname: haproxy.edge.local
+    dns:
+      - <hidden>
+    ports:
+      - "${EDGE_HTTP}:80"
+      - "${EDGE_HTTPS}:443"
+    volumes:
+      - ./services/haproxy/etc/haproxy:/etc/haproxy:ro
+      - ./volumes/haproxy:/var/lib/haproxy
+    networks:
+      frontend:
+        ipv4_address: <hidden>
+      backend:
+        ipv4_address: <hidden>
+    depends_on: [dns]
+    healthcheck:
+      test: ["CMD-SHELL", "haproxy -c -f /etc/haproxy/haproxy.cfg"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  # ─────────────────────────────────── Nginx (apps) ───────────────────────────────────
+  nginx:
+    build: ./services/nginx
+    container_name: edge-nginx
+    hostname: nginx.edge.local
+    dns:
+      - <hidden>
+    volumes:
+      - ./volumes/nginx:/var/www/html
+      - ./services/nginx/etc/nginx:/etc/nginx:ro
+    networks:
+      backend:
+        ipv4_address: <hidden>
+    depends_on: [dns]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1/ || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+
+# ─────────────────────────────────── auth (Freeipa) ───────────────────────────────────
+  auth:
+    image: quay.io/freeipa/freeipa-server:rocky-9
+    container_name: edge-freeipa
+    hostname: ipa.edge.local
+    environment:
+      - PASSWORD=ChangeMeNow123!
+      - IPA_SERVER_HOSTNAME=ipa.edge.local
+      - IPA_SERVER_IP=<hidden>
+    command: >
+      ipa-server-install -U
+      --realm=EDGE.LOCAL
+      --domain=edge.local
+      --no-ntp
+      --no-dns
+    privileged: true
+    security_opt:
+      - seccomp=unconfined
+    volumes:
+      - auth:/data
+    tmpfs:
+      - /run
+      - /tmp
+    networks:
+      backend:
+        ipv4_address: <hidden>
+  # Publish ONLY the web UI to high host ports (keep Kerberos/LDAP internal)
+    ports:
+      - "18080:80"
+      - "18443:443"
+
+  # ─────────────────────────────── Support (bastion) ──────────────────────────────────
+  support:
+    build: ./services/support
+    container_name: edge-support
+    hostname: support.edge.local
+    dns:
+      - <hidden>
+    tty: true
+    networks:
+      backend:
+        ipv4_address: <hidden>
+
+  # ─────────────────────────── Wazuh (single-manager) ─────────────────────────────────
+  wazuh:
+    build: ./services/wazuh
+    container_name: edge-wazuh
+    hostname: wazuh.edge.local
+    dns:
+      - <hidden>
+    privileged: true
+    networks:
+      monitoring:
+        ipv4_address: <hidden>
+      backend:
+        ipv4_address: <hidden>
+    volumes:
+      - ./volumes/wazuh:/var/ossec
+      - ./services/wazuh/etc/wazuh:/var/ossec/etc:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pgrep -f ossec-analysisd >/dev/null || exit 1"]
+    depends_on: [dns]
+
+  # ───────────────────────────── Checkmk Raw (OMD) ────────────────────────────────────
+  checkmk:
+    platform: linux/amd64
+    build: ./services/checkmk
+    container_name: edge-checkmk
+    hostname: checkmk.edge.local
+    dns:
+      - <hidden>
+    networks:
+      monitoring:
+        ipv4_address: <hidden>
+      backend:
+        ipv4_address: <hidden>
+    volumes:
+      - ./volumes/checkmk:/omd/sites
+    healthcheck:
+      test: ["CMD-SHELL", "omd version >/dev/null 2>&1 || exit 1"]
+      interval: 60s
+      timeout: 10s
+      retries: 5
+    depends_on: [dns]
+
+  # ─────────────────────────────── MFT (SFTP/FTP) ─────────────────────────────────────
+  mft:
+    build: ./services/mft
+    container_name: edge-mft
+    hostname: mft.edge.local
+    dns:
+      - <hidden>
+    ports:
+      - "${SFTP_PORT}:22"
+    volumes:
+      - ./volumes/mft:/data
+      - ./services/mft/etc/ssh/sshd_config:/etc/ssh/sshd_config:ro
+      - ./services/mft/etc/vsftpd.conf:/etc/vsftpd.conf:ro
+    networks:
+      backend:
+        ipv4_address: <hidden>
+    healthcheck:
+      test: ["CMD-SHELL", "sshd -t"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+    depends_on: [dns]

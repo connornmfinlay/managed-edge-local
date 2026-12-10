@@ -1,0 +1,8 @@
+volumes/auth/*
+volumes/checkmk/*
+volumes/dns/*
+volumes/haproxy/*
+volumes/mft/*
+volumes/nginx/*
+volumes/support/*
+volumes/wazuh/*
